@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: Build and Test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Check for Go source files
+        id: go-files
+        run: |
+          if find . -name '*.go' -not -path './.git/*' -print -quit | grep -q .; then
+            echo "found=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "found=false" >> "$GITHUB_OUTPUT"
+            echo "No Go source files found; skipping Go checks."
+          fi
+
+      - name: Vet
+        if: steps.go-files.outputs.found == 'true'
+        run: go vet ./...
+
+      - name: Build
+        if: steps.go-files.outputs.found == 'true'
+        run: go build -v ./...
+
+      - name: Test
+        if: steps.go-files.outputs.found == 'true'
+        run: go test -race -v ./...
