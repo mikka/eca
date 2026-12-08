@@ -80,6 +80,7 @@ Follow these rules when you create branches, stage changes, and write commit mes
   * `test/` for adding or updating tests (e.g., `test/add-order-service-mocks`)
   * `chore/` for tooling, dependencies, or CI updates (e.g., `chore/upgrade-go-1-24`)
 * **Keep Branches Focused:** Limit each branch to one single task, issue, or feature. Do not mix unrelated refactoring with feature changes.
+* **SHA-256 Repository CI:** This repository uses Git's `sha256` object format. Use `actions/checkout@v6` (`>= v6.0.3`) or newer in GitHub Actions workflows so repository initialization supports SHA-256.
 
 ## 2. Conventional Commits
 Format all commit messages according to the **Conventional Commits 1.0.0** specification:
