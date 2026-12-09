@@ -217,9 +217,9 @@ func TestRedisStoreLiveIntegration(t *testing.T) {
 	if err := st.RecordBatch(ctx, store.Batch{
 		Processed: 4,
 		Senders: map[string]int64{
-			"kay.mann@enron.com":       2,
-			"zoe@enron.com":            1,
-			"alice@enron.com":          1,
+			"kay.mann@enron.com": 2,
+			"zoe@enron.com":      1,
+			"alice@enron.com":    1,
 		},
 	}); err != nil {
 		t.Fatalf("live RecordBatch error: %v", err)

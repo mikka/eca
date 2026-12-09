@@ -33,5 +33,6 @@ go.work.sum
 # .idea/
 # .vscode/
 
+bin/
 data/
 

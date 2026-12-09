@@ -1,0 +1,30 @@
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: enron-dataset-pv
+  labels:
+    app.kubernetes.io/name: eca
+spec:
+  storageClassName: manual
+  capacity:
+    storage: 5Gi
+  accessModes:
+    - ReadOnlyMany
+  hostPath:
+    path: /enron-data
+    type: Directory
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: enron-dataset-pvc
+  labels:
+    app.kubernetes.io/name: eca
+spec:
+  storageClassName: manual
+  volumeName: enron-dataset-pv
+  accessModes:
+    - ReadOnlyMany
+  resources:
+    requests:
+      storage: 5Gi

@@ -213,9 +213,9 @@ func (s *Service) run(startedAt time.Time) {
 	jobs := make(chan source.Entry, s.workers*queueMultiplier)
 
 	var (
-		errMu     sync.Mutex
-		fatalErr  error
-		workerWG  sync.WaitGroup
+		errMu    sync.Mutex
+		fatalErr error
+		workerWG sync.WaitGroup
 	)
 	recordFatal := func(err error) {
 		if err == nil {
@@ -354,6 +354,6 @@ func parseEntry(entry source.Entry) (string, error) {
 
 type noopObserver struct{}
 
-func (noopObserver) OnIngestionStart()                                    {}
-func (noopObserver) OnBatchRecorded(int64, int64)                         {}
-func (noopObserver) OnIngestionFinish(store.State, time.Duration)         {}
+func (noopObserver) OnIngestionStart()                            {}
+func (noopObserver) OnBatchRecorded(int64, int64)                 {}
+func (noopObserver) OnIngestionFinish(store.State, time.Duration) {}

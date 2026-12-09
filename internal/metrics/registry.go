@@ -34,17 +34,17 @@ type durationTotals struct {
 
 // Registry tracks ingestion, HTTP, and runtime metrics without global state.
 type Registry struct {
-	mu                     sync.RWMutex
-	ingestionState         store.State
-	currentProcessed       int64
-	currentFailed          int64
-	totalProcessed         int64
-	totalFailed            int64
-	runsCompleted          int64
-	runsFailed             int64
-	lastDurationSeconds    float64
-	httpRequests           map[httpReqKey]int64
-	httpRequestDurations   map[httpRouteKey]*durationTotals
+	mu                   sync.RWMutex
+	ingestionState       store.State
+	currentProcessed     int64
+	currentFailed        int64
+	totalProcessed       int64
+	totalFailed          int64
+	runsCompleted        int64
+	runsFailed           int64
+	lastDurationSeconds  float64
+	httpRequests         map[httpReqKey]int64
+	httpRequestDurations map[httpRouteKey]*durationTotals
 }
 
 // NewRegistry creates an initialized Registry in the idle state.

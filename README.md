@@ -53,6 +53,18 @@ Stop the stack and remove the Redis volume:
 docker compose down -v
 ```
 
+### Run with Make
+
+Run `make help` to list all build, test, Docker Compose, and `kind` targets:
+
+```bash
+make help
+make check
+make run
+make compose-up
+make kind-up
+```
+
 ## Configuration
 
 Set these environment variables before you start the service:
