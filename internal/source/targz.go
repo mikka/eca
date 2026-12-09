@@ -12,32 +12,40 @@ import (
 	"sync"
 )
 
-const defaultMaxHeaderBytes = 64 * 1024
+const (
+	defaultMaxEntryBytes = 8 * 1024 * 1024
+	maxPooledBufCap      = 64 * 1024
+)
 
 // TarGzOption configures a TarGzSource.
 type TarGzOption func(*TarGzSource)
 
-// WithMaxHeaderBytes sets the maximum bytes read per archive entry.
-func WithMaxHeaderBytes(n int64) TarGzOption {
+// WithMaxEntryBytes sets the maximum bytes read per archive entry.
+func WithMaxEntryBytes(n int64) TarGzOption {
 	return func(s *TarGzSource) {
 		if n > 0 {
-			s.maxHeaderBytes = n
+			s.maxEntryBytes = n
 		}
 	}
 }
 
+// WithMaxHeaderBytes sets the maximum bytes read per archive entry.
+func WithMaxHeaderBytes(n int64) TarGzOption {
+	return WithMaxEntryBytes(n)
+}
+
 // TarGzSource streams email entries from a .tar.gz archive file.
 type TarGzSource struct {
-	path           string
-	maxHeaderBytes int64
-	bufPool        sync.Pool
+	path          string
+	maxEntryBytes int64
+	bufPool       sync.Pool
 }
 
 // NewTarGzSource creates a TarGzSource for the given archive file path.
 func NewTarGzSource(path string, opts ...TarGzOption) *TarGzSource {
 	s := &TarGzSource{
-		path:           path,
-		maxHeaderBytes: defaultMaxHeaderBytes,
+		path:          path,
+		maxEntryBytes: defaultMaxEntryBytes,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -110,7 +118,7 @@ func (s *TarGzSource) Emit(ctx context.Context, send func(Entry) error) error {
 
 		buf := s.bufPool.Get().(*bytes.Buffer)
 		buf.Reset()
-		if _, err := io.Copy(buf, io.LimitReader(tr, s.maxHeaderBytes)); err != nil {
+		if _, err := io.Copy(buf, io.LimitReader(tr, s.maxEntryBytes)); err != nil {
 			s.releaseBuffer(buf)
 			return fmt.Errorf("cannot read tar entry %q: %w", hdr.Name, err)
 		}
@@ -137,7 +145,7 @@ func (s *TarGzSource) Emit(ctx context.Context, send func(Entry) error) error {
 
 func (s *TarGzSource) releaseBuffer(buf *bytes.Buffer) {
 	// Drop oversized buffers so the pool stays bounded in memory.
-	if buf.Cap() > int(s.maxHeaderBytes)*2 {
+	if buf.Cap() > maxPooledBufCap {
 		return
 	}
 	buf.Reset()

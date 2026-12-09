@@ -46,15 +46,17 @@ func (f *fakeSource) Emit(ctx context.Context, send func(source.Entry) error) er
 }
 
 type spyObserver struct {
-	starts    atomic.Int64
-	processed atomic.Int64
-	failed    atomic.Int64
-	finishes  atomic.Int64
+	starts     atomic.Int64
+	processed  atomic.Int64
+	duplicates atomic.Int64
+	failed     atomic.Int64
+	finishes   atomic.Int64
 }
 
 func (o *spyObserver) OnIngestionStart() { o.starts.Add(1) }
-func (o *spyObserver) OnBatchRecorded(p, f int64) {
+func (o *spyObserver) OnBatchRecorded(p, d, f int64) {
 	o.processed.Add(p)
+	o.duplicates.Add(d)
 	o.failed.Add(f)
 }
 func (o *spyObserver) OnIngestionFinish(store.State, time.Duration) { o.finishes.Add(1) }
@@ -62,9 +64,11 @@ func (o *spyObserver) OnIngestionFinish(store.State, time.Duration) { o.finishes
 func TestServiceStartAndComplete(t *testing.T) {
 	src := &fakeSource{
 		entries: []string{
-			"From: alice@enron.com\r\n\r\nhello",
-			"From: \"Alice\" <ALICE@enron.com>\r\n\r\nhello 2",
-			"From: bob@enron.com\r\n\r\nhi",
+			"Message-ID: <1@thyme>\r\nDate: Mon, 1 Jan 2001 00:00:00 +0000\r\nFrom: alice@enron.com\r\nSubject: Hi\r\n\r\nhello",
+			// Duplicate copy in another folder (different Message-ID, same content).
+			"Message-ID: <2@thyme>\r\nDate: Mon, 1 Jan 2001 00:00:00 +0000\r\nFrom: \"Alice\" <ALICE@enron.com>\r\nSubject: Hi\r\nX-Folder: Sent\r\n\r\nhello",
+			"Message-ID: <3@thyme>\r\nDate: Mon, 1 Jan 2001 01:00:00 +0000\r\nFrom: \"Alice\" <ALICE@enron.com>\r\nSubject: Hi 2\r\n\r\nhello 2",
+			"Message-ID: <4@thyme>\r\nDate: Mon, 1 Jan 2001 02:00:00 +0000\r\nFrom: bob@enron.com\r\nSubject: Update\r\n\r\nhi",
 			"Subject: Missing sender\r\n\r\nno from header",
 		},
 	}
@@ -86,8 +90,8 @@ func TestServiceStartAndComplete(t *testing.T) {
 	if !status.Finished || status.State != store.StateCompleted {
 		t.Fatalf("status = %+v, want completed", status)
 	}
-	if status.TotalMessages != 3 || status.FailedMessages != 1 {
-		t.Fatalf("counts = (%d, %d), want (3, 1)", status.TotalMessages, status.FailedMessages)
+	if status.TotalMessages != 3 || status.DuplicateMessages != 1 || status.FailedMessages != 1 {
+		t.Fatalf("counts = (total=%d, dup=%d, failed=%d), want (3, 1, 1)", status.TotalMessages, status.DuplicateMessages, status.FailedMessages)
 	}
 
 	top, err := svc.TopSenders(context.Background(), 10)
@@ -97,9 +101,9 @@ func TestServiceStartAndComplete(t *testing.T) {
 	if len(top) != 2 || top[0].Sender != "alice@enron.com" || top[0].Count != 2 {
 		t.Fatalf("TopSenders = %+v", top)
 	}
-	if obs.starts.Load() != 1 || obs.processed.Load() != 3 || obs.failed.Load() != 1 || obs.finishes.Load() != 1 {
-		t.Fatalf("observer recorded unexpected values: starts=%d processed=%d failed=%d finishes=%d",
-			obs.starts.Load(), obs.processed.Load(), obs.failed.Load(), obs.finishes.Load())
+	if obs.starts.Load() != 1 || obs.processed.Load() != 3 || obs.duplicates.Load() != 1 || obs.failed.Load() != 1 || obs.finishes.Load() != 1 {
+		t.Fatalf("observer recorded unexpected values: starts=%d processed=%d duplicates=%d failed=%d finishes=%d",
+			obs.starts.Load(), obs.processed.Load(), obs.duplicates.Load(), obs.failed.Load(), obs.finishes.Load())
 	}
 
 	// Re-running after completion resets and completes cleanly.
@@ -109,8 +113,8 @@ func TestServiceStartAndComplete(t *testing.T) {
 	waitForFinish(t, svc)
 
 	status, _ = svc.Status(context.Background())
-	if status.TotalMessages != 3 || status.FailedMessages != 1 {
-		t.Fatalf("counts after rerun = (%d, %d), want (3, 1)", status.TotalMessages, status.FailedMessages)
+	if status.TotalMessages != 3 || status.DuplicateMessages != 1 || status.FailedMessages != 1 {
+		t.Fatalf("counts after rerun = (total=%d, dup=%d, failed=%d), want (3, 1, 1)", status.TotalMessages, status.DuplicateMessages, status.FailedMessages)
 	}
 }
 

@@ -14,7 +14,7 @@ import (
 func TestRegistryServeHTTP(t *testing.T) {
 	reg := NewRegistry()
 	reg.OnIngestionStart()
-	reg.OnBatchRecorded(100, 2)
+	reg.OnBatchRecorded(100, 15, 2)
 	reg.OnIngestionFinish(store.StateCompleted, 1500*time.Millisecond)
 	reg.ObserveHTTPRequest(http.MethodPost, "/start", http.StatusAccepted, 5*time.Millisecond)
 	reg.ObserveHTTPRequest(http.MethodGet, "/status", http.StatusOK, 2*time.Millisecond)
@@ -36,6 +36,8 @@ func TestRegistryServeHTTP(t *testing.T) {
 		`eca_ingestion_state{state="running"} 0`,
 		`eca_messages_processed_current 100`,
 		`eca_messages_processed_total 100`,
+		`eca_messages_duplicates_current 15`,
+		`eca_messages_duplicates_total 15`,
 		`eca_messages_failed_current 2`,
 		`eca_messages_failed_total 2`,
 		`eca_ingestion_runs_total{outcome="completed"} 1`,
@@ -59,7 +61,7 @@ func TestRegistryConcurrency(t *testing.T) {
 	var wg sync.WaitGroup
 	for range 8 {
 		wg.Go(func() {
-			reg.OnBatchRecorded(10, 1)
+			reg.OnBatchRecorded(10, 3, 1)
 			reg.ObserveHTTPRequest(http.MethodGet, "/status", http.StatusOK, time.Millisecond)
 		})
 	}

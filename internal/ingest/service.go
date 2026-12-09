@@ -41,7 +41,7 @@ type RunRepository interface {
 
 // SenderRepository records sender batches and queries top senders.
 type SenderRepository interface {
-	RecordBatch(ctx context.Context, batch store.Batch) error
+	RecordBatch(ctx context.Context, batch store.Batch) (store.BatchResult, error)
 	TopSenders(ctx context.Context, limit int) ([]store.SenderCount, error)
 }
 
@@ -54,7 +54,7 @@ type Store interface {
 // Observer receives lifecycle events for telemetry and metrics.
 type Observer interface {
 	OnIngestionStart()
-	OnBatchRecorded(processed, failed int64)
+	OnBatchRecorded(processed, duplicates, failed int64)
 	OnIngestionFinish(state store.State, duration time.Duration)
 }
 
@@ -277,6 +277,7 @@ func (s *Service) run(startedAt time.Time) {
 	if finalState == store.StateCompleted {
 		s.logger.Info("ingestion completed",
 			"total_messages", status.TotalMessages,
+			"duplicate_messages", status.DuplicateMessages,
 			"failed_messages", status.FailedMessages,
 			"duration_ms", duration.Milliseconds(),
 		)
@@ -286,32 +287,36 @@ func (s *Service) run(startedAt time.Time) {
 	s.logger.Error("ingestion failed",
 		"error", errMsg,
 		"total_messages", status.TotalMessages,
+		"duplicate_messages", status.DuplicateMessages,
 		"failed_messages", status.FailedMessages,
 		"duration_ms", duration.Milliseconds(),
 	)
 }
 
 func (s *Service) work(ctx context.Context, jobs <-chan source.Entry) error {
-	senders := make(map[string]int64, s.batchSize)
-	var processed int64
+	messages := make([]store.MessageRecord, 0, s.batchSize)
+	localSeen := make(map[string]struct{}, s.batchSize)
+	var localDups int64
 	var failed int64
 
 	flush := func() error {
-		if processed == 0 && failed == 0 {
+		if len(messages) == 0 && localDups == 0 && failed == 0 {
 			return nil
 		}
 		batch := store.Batch{
-			Processed: processed,
-			Failed:    failed,
-			Senders:   senders,
+			Messages:   messages,
+			Duplicates: localDups,
+			Failed:     failed,
 		}
-		if err := s.store.RecordBatch(ctx, batch); err != nil {
+		res, err := s.store.RecordBatch(ctx, batch)
+		if err != nil {
 			return fmt.Errorf("cannot record batch: %w", err)
 		}
-		s.observer.OnBatchRecorded(processed, failed)
+		s.observer.OnBatchRecorded(res.Processed, res.Duplicates, res.Failed)
 
-		senders = make(map[string]int64, s.batchSize)
-		processed = 0
+		messages = make([]store.MessageRecord, 0, s.batchSize)
+		localSeen = make(map[string]struct{}, s.batchSize)
+		localDups = 0
 		failed = 0
 		return nil
 	}
@@ -321,16 +326,21 @@ func (s *Service) work(ctx context.Context, jobs <-chan source.Entry) error {
 			continue
 		}
 
-		sender, err := parseEntry(entry)
+		msg, err := parseEntry(entry)
 		if err != nil {
 			failed++
 			s.logger.Debug("skipping email entry", "entry", entry.Name, "error", err)
+		} else if _, dup := localSeen[msg.Fingerprint]; dup {
+			localDups++
 		} else {
-			processed++
-			senders[sender]++
+			localSeen[msg.Fingerprint] = struct{}{}
+			messages = append(messages, store.MessageRecord{
+				Fingerprint: msg.Fingerprint,
+				Sender:      msg.Sender,
+			})
 		}
 
-		if int(processed+failed) >= s.batchSize {
+		if len(messages)+int(localDups+failed) >= s.batchSize {
 			if err := flush(); err != nil {
 				return err
 			}
@@ -340,18 +350,18 @@ func (s *Service) work(ctx context.Context, jobs <-chan source.Entry) error {
 	return flush()
 }
 
-func parseEntry(entry source.Entry) (string, error) {
+func parseEntry(entry source.Entry) (email.Message, error) {
 	rc, err := entry.Open()
 	if err != nil {
-		return "", err
+		return email.Message{}, err
 	}
 	defer func() { _ = rc.Close() }()
 
-	return email.ExtractSender(rc)
+	return email.Parse(rc)
 }
 
 type noopObserver struct{}
 
 func (noopObserver) OnIngestionStart()                            {}
-func (noopObserver) OnBatchRecorded(int64, int64)                 {}
+func (noopObserver) OnBatchRecorded(int64, int64, int64)          {}
 func (noopObserver) OnIngestionFinish(store.State, time.Duration) {}

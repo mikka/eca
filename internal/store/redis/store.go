@@ -31,17 +31,51 @@ if redis.call("EXISTS", KEYS[1]) == 1 then
 	return 0
 end
 redis.call("SET", KEYS[1], ARGV[1], "PX", ARGV[2])
-redis.call("DEL", KEYS[3])
+redis.call("DEL", KEYS[3], KEYS[4])
 redis.call("DEL", KEYS[2])
 redis.call("HSET", KEYS[2],
 	"state", "running",
 	"total_messages", "0",
+	"duplicate_messages", "0",
 	"failed_messages", "0",
 	"started_at", ARGV[3],
 	"finished_at", "",
 	"error", ""
 )
 return 1
+`)
+
+var recordBatchScript = goredis.NewScript(`
+local failed = tonumber(ARGV[1]) or 0
+local dups = tonumber(ARGV[2]) or 0
+local processed = 0
+local senderCounts = {}
+
+for i = 3, #ARGV, 2 do
+	local fp = ARGV[i]
+	local sender = ARGV[i + 1]
+	if fp == "" or redis.call("SADD", KEYS[3], fp) == 1 then
+		processed = processed + 1
+		senderCounts[sender] = (senderCounts[sender] or 0) + 1
+	else
+		dups = dups + 1
+	end
+end
+
+if processed > 0 then
+	redis.call("HINCRBY", KEYS[1], "total_messages", processed)
+	for sender, count in pairs(senderCounts) do
+		redis.call("ZINCRBY", KEYS[2], count, sender)
+	end
+end
+if dups > 0 then
+	redis.call("HINCRBY", KEYS[1], "duplicate_messages", dups)
+end
+if failed > 0 then
+	redis.call("HINCRBY", KEYS[1], "failed_messages", failed)
+end
+
+return {processed, dups}
 `)
 
 var renewLockScript = goredis.NewScript(`
@@ -154,7 +188,7 @@ func (s *Store) TryStart(ctx context.Context, startedAt time.Time) (bool, error)
 	res, err := tryStartScript.Run(
 		ctx,
 		s.client,
-		[]string{s.lockKey(), s.runKey(), s.sendersKey()},
+		[]string{s.lockKey(), s.runKey(), s.sendersKey(), s.seenKey()},
 		token,
 		s.lockTTL.Milliseconds(),
 		startedAt.UTC().Format(time.RFC3339Nano),
@@ -170,33 +204,39 @@ func (s *Store) TryStart(ctx context.Context, startedAt time.Time) (bool, error)
 	return true, nil
 }
 
-// RecordBatch writes processed totals, failed totals, and sender counts in one pipeline.
-func (s *Store) RecordBatch(ctx context.Context, batch store.Batch) error {
+// RecordBatch deduplicates messages and updates totals and sender rankings atomically.
+func (s *Store) RecordBatch(ctx context.Context, batch store.Batch) (store.BatchResult, error) {
 	if err := ctx.Err(); err != nil {
-		return err
+		return store.BatchResult{}, err
 	}
-	if batch.Processed == 0 && batch.Failed == 0 && len(batch.Senders) == 0 {
-		return nil
-	}
-
-	pipe := s.client.Pipeline()
-	runKey := s.runKey()
-	sendersKey := s.sendersKey()
-
-	if batch.Processed != 0 {
-		pipe.HIncrBy(ctx, runKey, "total_messages", batch.Processed)
-	}
-	if batch.Failed != 0 {
-		pipe.HIncrBy(ctx, runKey, "failed_messages", batch.Failed)
-	}
-	for sender, count := range batch.Senders {
-		pipe.ZIncrBy(ctx, sendersKey, float64(count), sender)
+	if len(batch.Messages) == 0 && batch.Duplicates == 0 && batch.Failed == 0 {
+		return store.BatchResult{}, nil
 	}
 
-	if _, err := pipe.Exec(ctx); err != nil {
-		return fmt.Errorf("cannot write batch to redis: %w", err)
+	args := make([]any, 0, 2+len(batch.Messages)*2)
+	args = append(args, batch.Failed, batch.Duplicates)
+	for _, msg := range batch.Messages {
+		args = append(args, msg.Fingerprint, msg.Sender)
 	}
-	return nil
+
+	counts, err := recordBatchScript.Run(
+		ctx,
+		s.client,
+		[]string{s.runKey(), s.sendersKey(), s.seenKey()},
+		args...,
+	).Int64Slice()
+	if err != nil {
+		return store.BatchResult{}, fmt.Errorf("cannot write batch to redis: %w", err)
+	}
+	if len(counts) != 2 {
+		return store.BatchResult{}, fmt.Errorf("unexpected redis batch result length: %d", len(counts))
+	}
+
+	return store.BatchResult{
+		Processed:  counts[0],
+		Duplicates: counts[1],
+		Failed:     batch.Failed,
+	}, nil
 }
 
 // Finish writes the final run state and releases the run lock.
@@ -250,6 +290,10 @@ func (s *Store) Status(ctx context.Context) (store.RunStatus, error) {
 	if err != nil {
 		return store.RunStatus{}, fmt.Errorf("cannot parse total_messages: %w", err)
 	}
+	duplicateMessages, err := parseInt64Field(fields["duplicate_messages"])
+	if err != nil {
+		return store.RunStatus{}, fmt.Errorf("cannot parse duplicate_messages: %w", err)
+	}
 	failedMessages, err := parseInt64Field(fields["failed_messages"])
 	if err != nil {
 		return store.RunStatus{}, fmt.Errorf("cannot parse failed_messages: %w", err)
@@ -272,13 +316,14 @@ func (s *Store) Status(ctx context.Context) (store.RunStatus, error) {
 	}
 
 	return store.RunStatus{
-		State:          state,
-		Finished:       state == store.StateCompleted,
-		TotalMessages:  totalMessages,
-		FailedMessages: failedMessages,
-		StartedAt:      startedAt,
-		FinishedAt:     finishedAt,
-		Error:          errMsg,
+		State:             state,
+		Finished:          state == store.StateCompleted,
+		TotalMessages:     totalMessages,
+		DuplicateMessages: duplicateMessages,
+		FailedMessages:    failedMessages,
+		StartedAt:         startedAt,
+		FinishedAt:        finishedAt,
+		Error:             errMsg,
 	}, nil
 }
 
@@ -344,6 +389,7 @@ func (s *Store) TopSenders(ctx context.Context, limit int) ([]store.SenderCount,
 func (s *Store) runKey() string     { return s.prefix + ":run" }
 func (s *Store) lockKey() string    { return s.prefix + ":run:lock" }
 func (s *Store) sendersKey() string { return s.prefix + ":senders" }
+func (s *Store) seenKey() string    { return s.prefix + ":seen" }
 
 func (s *Store) startHeartbeat(token string) {
 	_ = s.stopHeartbeatAndTakeToken()

@@ -2,6 +2,7 @@ package redis
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"sync"
 	"testing"
@@ -52,12 +53,32 @@ func TestRedisStoreLifecycleAndReset(t *testing.T) {
 		t.Fatalf("second TryStart = (%v, %v), want (false, nil)", startedAgain, err)
 	}
 
-	if err := st.RecordBatch(ctx, store.Batch{
-		Processed: 3,
-		Failed:    1,
-		Senders:   map[string]int64{"a@enron.com": 2, "b@enron.com": 1},
-	}); err != nil {
-		t.Fatalf("RecordBatch error: %v", err)
+	res1, err := st.RecordBatch(ctx, store.Batch{
+		Messages: []store.MessageRecord{
+			{Fingerprint: "fp1", Sender: "a@enron.com"},
+			{Fingerprint: "fp2", Sender: "a@enron.com"},
+			{Fingerprint: "fp3", Sender: "b@enron.com"},
+		},
+		Failed: 1,
+	})
+	if err != nil {
+		t.Fatalf("first RecordBatch error: %v", err)
+	}
+	if res1.Processed != 3 || res1.Duplicates != 0 || res1.Failed != 1 {
+		t.Fatalf("first BatchResult = %+v, want {3 0 1}", res1)
+	}
+
+	res2, err := st.RecordBatch(ctx, store.Batch{
+		Messages: []store.MessageRecord{
+			{Fingerprint: "fp1", Sender: "a@enron.com"},
+		},
+		Duplicates: 1,
+	})
+	if err != nil {
+		t.Fatalf("second RecordBatch error: %v", err)
+	}
+	if res2.Processed != 0 || res2.Duplicates != 2 || res2.Failed != 0 {
+		t.Fatalf("second BatchResult = %+v, want {0 2 0}", res2)
 	}
 
 	if err := st.Finish(ctx, store.StateCompleted, t0.Add(2*time.Second), ""); err != nil {
@@ -68,7 +89,7 @@ func TestRedisStoreLifecycleAndReset(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Status error: %v", err)
 	}
-	if !status.Finished || status.State != store.StateCompleted || status.TotalMessages != 3 || status.FailedMessages != 1 {
+	if !status.Finished || status.State != store.StateCompleted || status.TotalMessages != 3 || status.DuplicateMessages != 2 || status.FailedMessages != 1 {
 		t.Fatalf("completed status = %+v", status)
 	}
 	if status.StartedAt == nil || !status.StartedAt.Equal(t0) {
@@ -78,7 +99,7 @@ func TestRedisStoreLifecycleAndReset(t *testing.T) {
 		t.Errorf("FinishedAt = %v, want %v", status.FinishedAt, t0.Add(2*time.Second))
 	}
 
-	// Re-starting after completion clears prior counts.
+	// Re-starting after completion clears prior counts and seen fingerprints.
 	restarted, err := st.TryStart(ctx, t0.Add(3*time.Second))
 	if err != nil || !restarted {
 		t.Fatalf("TryStart after completion = (%v, %v), want (true, nil)", restarted, err)
@@ -88,16 +109,15 @@ func TestRedisStoreLifecycleAndReset(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Status after reset error: %v", err)
 	}
-	if status.Finished || status.State != store.StateRunning || status.TotalMessages != 0 || status.FailedMessages != 0 {
+	if status.Finished || status.State != store.StateRunning || status.TotalMessages != 0 || status.DuplicateMessages != 0 || status.FailedMessages != 0 {
 		t.Fatalf("reset status = %+v", status)
 	}
 
-	top, err := st.TopSenders(ctx, 10)
-	if err != nil {
-		t.Fatalf("TopSenders after reset error: %v", err)
-	}
-	if len(top) != 0 {
-		t.Fatalf("TopSenders after reset = %v, want empty", top)
+	res3, err := st.RecordBatch(ctx, store.Batch{
+		Messages: []store.MessageRecord{{Fingerprint: "fp1", Sender: "a@enron.com"}},
+	})
+	if err != nil || res3.Processed != 1 || res3.Duplicates != 0 {
+		t.Fatalf("RecordBatch after reset = (%+v, %v), want processed=1", res3, err)
 	}
 }
 
@@ -110,20 +130,31 @@ func TestRedisStoreTopSendersTieBreakAndConcurrency(t *testing.T) {
 	}
 
 	var wg sync.WaitGroup
-	for range 8 {
+	for i := range 8 {
+		workerID := i
 		wg.Go(func() {
-			_ = st.RecordBatch(ctx, store.Batch{
-				Processed: 5,
-				Senders: map[string]int64{
-					"zoe@enron.com":     1,
-					"charlie@enron.com": 1,
-					"alice@enron.com":   2,
-					"bob@enron.com":     1,
+			_, _ = st.RecordBatch(ctx, store.Batch{
+				Messages: []store.MessageRecord{
+					{Fingerprint: fmt.Sprintf("z-%d", workerID), Sender: "zoe@enron.com"},
+					{Fingerprint: fmt.Sprintf("c-%d", workerID), Sender: "charlie@enron.com"},
+					{Fingerprint: fmt.Sprintf("a1-%d", workerID), Sender: "alice@enron.com"},
+					{Fingerprint: fmt.Sprintf("a2-%d", workerID), Sender: "alice@enron.com"},
+					{Fingerprint: fmt.Sprintf("b-%d", workerID), Sender: "bob@enron.com"},
+					// Shared duplicate fingerprint across all 8 workers; should only count once.
+					{Fingerprint: "shared-dup", Sender: "dup@enron.com"},
 				},
 			})
 		})
 	}
 	wg.Wait()
+
+	status, err := st.Status(ctx)
+	if err != nil {
+		t.Fatalf("Status error: %v", err)
+	}
+	if status.TotalMessages != 41 || status.DuplicateMessages != 7 {
+		t.Fatalf("status counts = (total=%d, dup=%d), want (41, 7)", status.TotalMessages, status.DuplicateMessages)
+	}
 
 	top, err := st.TopSenders(ctx, 2)
 	if err != nil {
@@ -200,7 +231,7 @@ func TestRedisStoreLiveIntegration(t *testing.T) {
 	prefix := "eca-it-" + time.Now().UTC().Format("20060102150405.000000000")
 	st := NewStore(client, WithKeyPrefix(prefix), WithLockTTL(10*time.Second))
 	defer func() {
-		_ = client.Del(ctx, st.lockKey(), st.runKey(), st.sendersKey()).Err()
+		_ = client.Del(ctx, st.lockKey(), st.runKey(), st.sendersKey(), st.seenKey()).Err()
 		_ = st.Close()
 	}()
 
@@ -212,15 +243,20 @@ func TestRedisStoreLiveIntegration(t *testing.T) {
 	if err != nil || !started {
 		t.Fatalf("live TryStart = (%v, %v), want (true, nil)", started, err)
 	}
-	if err := st.RecordBatch(ctx, store.Batch{
-		Processed: 4,
-		Senders: map[string]int64{
-			"kay.mann@enron.com": 2,
-			"zoe@enron.com":      1,
-			"alice@enron.com":    1,
+	res, err := st.RecordBatch(ctx, store.Batch{
+		Messages: []store.MessageRecord{
+			{Fingerprint: "fp-k1", Sender: "kay.mann@enron.com"},
+			{Fingerprint: "fp-k2", Sender: "kay.mann@enron.com"},
+			{Fingerprint: "fp-k1", Sender: "kay.mann@enron.com"}, // duplicate
+			{Fingerprint: "fp-z1", Sender: "zoe@enron.com"},
+			{Fingerprint: "fp-a1", Sender: "alice@enron.com"},
 		},
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatalf("live RecordBatch error: %v", err)
+	}
+	if res.Processed != 4 || res.Duplicates != 1 {
+		t.Fatalf("live BatchResult = %+v, want {4 1 0}", res)
 	}
 	if err := st.Finish(ctx, store.StateCompleted, time.Now(), ""); err != nil {
 		t.Fatalf("live Finish error: %v", err)

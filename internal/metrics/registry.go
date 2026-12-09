@@ -37,8 +37,10 @@ type Registry struct {
 	mu                   sync.RWMutex
 	ingestionState       store.State
 	currentProcessed     int64
+	currentDuplicates    int64
 	currentFailed        int64
 	totalProcessed       int64
+	totalDuplicates      int64
 	totalFailed          int64
 	runsCompleted        int64
 	runsFailed           int64
@@ -63,17 +65,20 @@ func (r *Registry) OnIngestionStart() {
 
 	r.ingestionState = store.StateRunning
 	r.currentProcessed = 0
+	r.currentDuplicates = 0
 	r.currentFailed = 0
 }
 
-// OnBatchRecorded adds processed and failed message counts from one batch.
-func (r *Registry) OnBatchRecorded(processed, failed int64) {
+// OnBatchRecorded adds processed, duplicate, and failed message counts from one batch.
+func (r *Registry) OnBatchRecorded(processed, duplicates, failed int64) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
 	r.currentProcessed += processed
+	r.currentDuplicates += duplicates
 	r.currentFailed += failed
 	r.totalProcessed += processed
+	r.totalDuplicates += duplicates
 	r.totalFailed += failed
 }
 
@@ -121,8 +126,10 @@ func (r *Registry) ServeHTTP(w http.ResponseWriter, _ *http.Request) {
 	r.mu.RLock()
 	state := r.ingestionState
 	curProcessed := r.currentProcessed
+	curDuplicates := r.currentDuplicates
 	curFailed := r.currentFailed
 	totProcessed := r.totalProcessed
+	totDuplicates := r.totalDuplicates
 	totFailed := r.totalFailed
 	runsCompleted := r.runsCompleted
 	runsFailed := r.runsFailed
@@ -179,6 +186,14 @@ func (r *Registry) ServeHTTP(w http.ResponseWriter, _ *http.Request) {
 	b.WriteString("# HELP eca_messages_processed_total Cumulative number of valid messages processed.\n")
 	b.WriteString("# TYPE eca_messages_processed_total counter\n")
 	fmt.Fprintf(&b, "eca_messages_processed_total %d\n", totProcessed)
+
+	b.WriteString("# HELP eca_messages_duplicates_current Number of duplicate messages skipped in the latest run.\n")
+	b.WriteString("# TYPE eca_messages_duplicates_current gauge\n")
+	fmt.Fprintf(&b, "eca_messages_duplicates_current %d\n", curDuplicates)
+
+	b.WriteString("# HELP eca_messages_duplicates_total Cumulative number of duplicate messages skipped.\n")
+	b.WriteString("# TYPE eca_messages_duplicates_total counter\n")
+	fmt.Fprintf(&b, "eca_messages_duplicates_total %d\n", totDuplicates)
 
 	b.WriteString("# HELP eca_messages_failed_current Number of failed files in the latest run.\n")
 	b.WriteString("# TYPE eca_messages_failed_current gauge\n")
