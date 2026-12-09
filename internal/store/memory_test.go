@@ -11,7 +11,7 @@ import (
 func TestMemoryStoreLifecycleAndReset(t *testing.T) {
 	ctx := context.Background()
 	st := NewMemoryStore()
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 
 	if err := st.Check(ctx); err != nil {
 		t.Fatalf("Check error: %v", err)

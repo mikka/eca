@@ -19,7 +19,7 @@ ECA_TEST_REDIS_ADDR ?= 127.0.0.1:6379
 
 .PHONY: help clean \
 	build run tidy fmt fmt-check \
-	vet test test-short test-cover test-redis check \
+	vet lint vuln test test-short test-cover test-redis check \
 	docker-build compose-up compose-down compose-clean compose-logs \
 	kind-up kind-forward kind-status kind-logs kind-down \
 	api-start api-status api-top
@@ -63,6 +63,12 @@ fmt-check: ## Fail if any Go source file needs formatting
 vet: ## Run go vet across all packages
 	go vet ./...
 
+lint: ## Run golangci-lint across all packages
+	golangci-lint run ./...
+
+vuln: ## Run govulncheck vulnerability scan
+	govulncheck ./...
+
 test: ## Run all unit tests with race detector
 	go test -race -v ./...
 
@@ -76,7 +82,7 @@ test-cover: ## Run tests with race detector and show coverage summary
 test-redis: ## Run live Redis integration test (set ECA_TEST_REDIS_ADDR)
 	ECA_TEST_REDIS_ADDR=$(ECA_TEST_REDIS_ADDR) go test -race -v -run TestRedisStoreLiveIntegration ./internal/store/redis
 
-check: fmt-check vet build test ## Run formatting check, vet, build, and race tests
+check: fmt-check vet lint vuln build test ## Run format check, vet, lint, vuln, build, and tests
 
 ##@ Docker & Compose
 

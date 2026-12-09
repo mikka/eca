@@ -83,13 +83,13 @@ func (s *TarGzSource) Emit(ctx context.Context, send func(Entry) error) error {
 	if err != nil {
 		return fmt.Errorf("cannot open archive %q: %w", s.path, err)
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	gzr, err := gzip.NewReader(f)
 	if err != nil {
 		return fmt.Errorf("cannot read gzip stream %q: %w", s.path, err)
 	}
-	defer gzr.Close()
+	defer func() { _ = gzr.Close() }()
 
 	tr := tar.NewReader(gzr)
 	for {
@@ -104,7 +104,7 @@ func (s *TarGzSource) Emit(ctx context.Context, send func(Entry) error) error {
 		if err != nil {
 			return fmt.Errorf("cannot read tar entry from %q: %w", s.path, err)
 		}
-		if hdr.Typeflag != tar.TypeReg && hdr.Typeflag != tar.TypeRegA {
+		if hdr.Typeflag != tar.TypeReg {
 			continue
 		}
 
