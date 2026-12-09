@@ -79,7 +79,7 @@ func TestServiceStartAndComplete(t *testing.T) {
 
 	waitForFinish(t, svc)
 
-	status, err := svc.Status()
+	status, err := svc.Status(context.Background())
 	if err != nil {
 		t.Fatalf("Status error: %v", err)
 	}
@@ -90,7 +90,7 @@ func TestServiceStartAndComplete(t *testing.T) {
 		t.Fatalf("counts = (%d, %d), want (3, 1)", status.TotalMessages, status.FailedMessages)
 	}
 
-	top, err := svc.TopSenders(10)
+	top, err := svc.TopSenders(context.Background(), 10)
 	if err != nil {
 		t.Fatalf("TopSenders error: %v", err)
 	}
@@ -108,7 +108,7 @@ func TestServiceStartAndComplete(t *testing.T) {
 	}
 	waitForFinish(t, svc)
 
-	status, _ = svc.Status()
+	status, _ = svc.Status(context.Background())
 	if status.TotalMessages != 3 || status.FailedMessages != 1 {
 		t.Fatalf("counts after rerun = (%d, %d), want (3, 1)", status.TotalMessages, status.FailedMessages)
 	}
@@ -146,7 +146,7 @@ func TestServiceCloseCancelsRun(t *testing.T) {
 
 	svc.Close()
 
-	status, err := svc.Status()
+	status, err := svc.Status(context.Background())
 	if err != nil {
 		t.Fatalf("Status error: %v", err)
 	}
@@ -163,7 +163,7 @@ func waitForFinish(t *testing.T, svc *Service) {
 	t.Helper()
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
-		status, err := svc.Status()
+		status, err := svc.Status(context.Background())
 		if err != nil {
 			t.Fatalf("Status error: %v", err)
 		}

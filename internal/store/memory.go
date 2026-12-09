@@ -3,6 +3,7 @@ package store
 
 import (
 	"cmp"
+	"context"
 	"slices"
 	"strings"
 	"sync"
@@ -63,9 +64,23 @@ func NewMemoryStore() *MemoryStore {
 	}
 }
 
+// Check confirms that the in-memory store is ready for requests.
+func (s *MemoryStore) Check(ctx context.Context) error {
+	return ctx.Err()
+}
+
+// Close releases store resources.
+func (s *MemoryStore) Close() error {
+	return nil
+}
+
 // TryStart moves the store to the running state and clears prior run data.
 // If the store is already running, TryStart returns false without changes.
-func (s *MemoryStore) TryStart(startedAt time.Time) (bool, error) {
+func (s *MemoryStore) TryStart(ctx context.Context, startedAt time.Time) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -85,7 +100,11 @@ func (s *MemoryStore) TryStart(startedAt time.Time) (bool, error) {
 }
 
 // RecordBatch adds processed totals, failed totals, and sender counts atomically.
-func (s *MemoryStore) RecordBatch(batch Batch) error {
+func (s *MemoryStore) RecordBatch(ctx context.Context, batch Batch) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -98,7 +117,11 @@ func (s *MemoryStore) RecordBatch(batch Batch) error {
 }
 
 // Finish marks the current ingestion run as completed or failed.
-func (s *MemoryStore) Finish(state State, finishedAt time.Time, errMsg string) error {
+func (s *MemoryStore) Finish(ctx context.Context, state State, finishedAt time.Time, errMsg string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -110,7 +133,11 @@ func (s *MemoryStore) Finish(state State, finishedAt time.Time, errMsg string) e
 }
 
 // Status returns a consistent snapshot of the current ingestion run.
-func (s *MemoryStore) Status() (RunStatus, error) {
+func (s *MemoryStore) Status(ctx context.Context) (RunStatus, error) {
+	if err := ctx.Err(); err != nil {
+		return RunStatus{}, err
+	}
+
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
@@ -127,7 +154,10 @@ func (s *MemoryStore) Status() (RunStatus, error) {
 
 // TopSenders returns at most limit senders ordered by count descending,
 // then sender address ascending for deterministic ties.
-func (s *MemoryStore) TopSenders(limit int) ([]SenderCount, error) {
+func (s *MemoryStore) TopSenders(ctx context.Context, limit int) ([]SenderCount, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if limit <= 0 {
 		return []SenderCount{}, nil
 	}

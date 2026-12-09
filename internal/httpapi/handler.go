@@ -25,12 +25,12 @@ type Starter interface {
 
 // StatusReader reads the current ingestion status.
 type StatusReader interface {
-	Status() (store.RunStatus, error)
+	Status(ctx context.Context) (store.RunStatus, error)
 }
 
 // TopSendersReader reads the highest-volume email senders.
 type TopSendersReader interface {
-	TopSenders(limit int) ([]store.SenderCount, error)
+	TopSenders(ctx context.Context, limit int) ([]store.SenderCount, error)
 }
 
 // IngestionService composes the service methods called by HTTP handlers.
@@ -62,10 +62,12 @@ func WithLogger(l *slog.Logger) Option {
 	}
 }
 
-// WithReadinessChecker sets the check run by GET /readyz.
+// WithReadinessChecker adds a check run by GET /readyz.
 func WithReadinessChecker(c ReadinessChecker) Option {
 	return func(h *Handler) {
-		h.readiness = c
+		if c != nil {
+			h.readiness = append(h.readiness, c)
+		}
 	}
 }
 
@@ -86,7 +88,7 @@ func WithMetricsHandler(mh http.Handler) Option {
 // Handler serves the service HTTP API and operational endpoints.
 type Handler struct {
 	svc            IngestionService
-	readiness      ReadinessChecker
+	readiness      []ReadinessChecker
 	metrics        HTTPMetrics
 	metricsHandler http.Handler
 	logger         *slog.Logger
@@ -169,8 +171,8 @@ func (h *Handler) handleStart(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (h *Handler) handleStatus(w http.ResponseWriter, _ *http.Request) {
-	status, err := h.svc.Status()
+func (h *Handler) handleStatus(w http.ResponseWriter, r *http.Request) {
+	status, err := h.svc.Status(r.Context())
 	if err != nil {
 		h.logger.Error("cannot read ingestion status", "error", err)
 		writeJSON(w, http.StatusInternalServerError, errorResponse{Error: "Cannot read ingestion status."})
@@ -180,8 +182,8 @@ func (h *Handler) handleStatus(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, status)
 }
 
-func (h *Handler) handleTopSenders(w http.ResponseWriter, _ *http.Request) {
-	senders, err := h.svc.TopSenders(defaultTopSendersLimit)
+func (h *Handler) handleTopSenders(w http.ResponseWriter, r *http.Request) {
+	senders, err := h.svc.TopSenders(r.Context(), defaultTopSendersLimit)
 	if err != nil {
 		h.logger.Error("cannot read top senders", "error", err)
 		writeJSON(w, http.StatusInternalServerError, errorResponse{Error: "Cannot read top senders."})
@@ -207,12 +209,12 @@ func (h *Handler) handleReadyz(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if h.readiness != nil {
-		if err := h.readiness.Check(r.Context()); err != nil {
+	for _, check := range h.readiness {
+		if err := check.Check(r.Context()); err != nil {
 			h.logger.Warn("readiness check failed", "error", err)
 			writeJSON(w, http.StatusServiceUnavailable, healthResponse{
 				Status: "not_ready",
-				Error:  "Dataset source is not ready.",
+				Error:  "Service dependency is not ready.",
 			})
 			return
 		}

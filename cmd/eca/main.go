@@ -12,17 +12,26 @@ import (
 	"syscall"
 	"time"
 
+	goredis "github.com/redis/go-redis/v9"
+
 	"github.com/mikka/eca/internal/config"
 	"github.com/mikka/eca/internal/httpapi"
 	"github.com/mikka/eca/internal/ingest"
 	"github.com/mikka/eca/internal/metrics"
 	"github.com/mikka/eca/internal/source"
 	"github.com/mikka/eca/internal/store"
+	redisstore "github.com/mikka/eca/internal/store/redis"
 )
 
 type datasetSource interface {
 	ingest.Source
 	httpapi.ReadinessChecker
+}
+
+type appStore interface {
+	ingest.Store
+	httpapi.ReadinessChecker
+	Close() error
 }
 
 func main() {
@@ -38,7 +47,7 @@ func main() {
 	}))
 
 	src := selectSource(cfg.DataPath, logger)
-	st := store.NewMemoryStore()
+	st := selectStore(cfg, logger)
 	reg := metrics.NewRegistry()
 
 	svc := ingest.NewService(
@@ -54,6 +63,7 @@ func main() {
 		svc,
 		httpapi.WithLogger(logger),
 		httpapi.WithReadinessChecker(src),
+		httpapi.WithReadinessChecker(st),
 		httpapi.WithMetrics(reg),
 		httpapi.WithMetricsHandler(reg),
 	)
@@ -75,6 +85,7 @@ func main() {
 		logger.Info("http server starting",
 			"addr", cfg.Addr,
 			"data_path", cfg.DataPath,
+			"store_type", cfg.StoreType,
 			"workers", cfg.Workers,
 			"batch_size", cfg.BatchSize,
 		)
@@ -89,6 +100,7 @@ func main() {
 		if err != nil {
 			logger.Error("http server failed", "error", err)
 			svc.Close()
+			closeStore(st, logger)
 			os.Exit(1)
 		}
 	case <-sigCtx.Done():
@@ -103,6 +115,7 @@ func main() {
 		}
 
 		svc.Close()
+		closeStore(st, logger)
 		logger.Info("service stopped")
 	}
 }
@@ -122,4 +135,27 @@ func selectSource(path string, logger *slog.Logger) datasetSource {
 		return source.NewTarGzSource(path)
 	}
 	return source.NewDirSource(path)
+}
+
+func selectStore(cfg config.Config, logger *slog.Logger) appStore {
+	if cfg.StoreType == config.StoreRedis {
+		client := goredis.NewClient(&goredis.Options{
+			Addr:     cfg.RedisAddr,
+			Password: cfg.RedisPassword,
+			DB:       cfg.RedisDB,
+		})
+		return redisstore.NewStore(
+			client,
+			redisstore.WithKeyPrefix(cfg.RedisKeyPrefix),
+			redisstore.WithLockTTL(cfg.RedisLockTTL),
+			redisstore.WithLogger(logger),
+		)
+	}
+	return store.NewMemoryStore()
+}
+
+func closeStore(st appStore, logger *slog.Logger) {
+	if err := st.Close(); err != nil {
+		logger.Error("store close failed", "error", err)
+	}
 }

@@ -13,10 +13,17 @@ import (
 )
 
 const (
+	StoreMemory = "memory"
+	StoreRedis  = "redis"
+
 	defaultAddr            = ":8080"
 	defaultDataPath        = "./data/maildir"
 	defaultBatchSize       = 500
 	defaultShutdownTimeout = 10 * time.Second
+	defaultStoreType       = StoreMemory
+	defaultRedisAddr       = "localhost:6379"
+	defaultRedisKeyPrefix  = "eca"
+	defaultRedisLockTTL    = 30 * time.Second
 )
 
 // Config holds runtime settings for the service.
@@ -27,6 +34,12 @@ type Config struct {
 	BatchSize       int
 	LogLevel        slog.Level
 	ShutdownTimeout time.Duration
+	StoreType       string
+	RedisAddr       string
+	RedisPassword   string
+	RedisDB         int
+	RedisKeyPrefix  string
+	RedisLockTTL    time.Duration
 }
 
 // LoadFromEnv reads service settings from process environment variables.
@@ -43,6 +56,10 @@ func Load(lookup func(string) (string, bool)) (Config, error) {
 		BatchSize:       defaultBatchSize,
 		LogLevel:        slog.LevelInfo,
 		ShutdownTimeout: defaultShutdownTimeout,
+		StoreType:       defaultStoreType,
+		RedisAddr:       defaultRedisAddr,
+		RedisKeyPrefix:  defaultRedisKeyPrefix,
+		RedisLockTTL:    defaultRedisLockTTL,
 	}
 
 	if v, ok := lookup("ECA_ADDR"); ok {
@@ -91,6 +108,47 @@ func Load(lookup func(string) (string, bool)) (Config, error) {
 		cfg.ShutdownTimeout = d
 	}
 
+	if v, ok := lookup("ECA_STORE_TYPE"); ok && strings.TrimSpace(v) != "" {
+		st, err := parseStoreType(v)
+		if err != nil {
+			return Config{}, err
+		}
+		cfg.StoreType = st
+	}
+
+	if v, ok := lookup("ECA_REDIS_ADDR"); ok {
+		cfg.RedisAddr = strings.TrimSpace(v)
+	}
+	if v, ok := lookup("ECA_REDIS_PASSWORD"); ok {
+		cfg.RedisPassword = v
+	}
+	if v, ok := lookup("ECA_REDIS_DB"); ok && strings.TrimSpace(v) != "" {
+		db, err := strconv.Atoi(strings.TrimSpace(v))
+		if err != nil || db < 0 {
+			return Config{}, fmt.Errorf("ECA_REDIS_DB must be a non-negative integer: %q", v)
+		}
+		cfg.RedisDB = db
+	}
+	if v, ok := lookup("ECA_REDIS_KEY_PREFIX"); ok {
+		cfg.RedisKeyPrefix = strings.TrimSpace(v)
+	}
+	if v, ok := lookup("ECA_REDIS_LOCK_TTL"); ok && strings.TrimSpace(v) != "" {
+		d, err := time.ParseDuration(strings.TrimSpace(v))
+		if err != nil || d <= 0 {
+			return Config{}, fmt.Errorf("ECA_REDIS_LOCK_TTL must be a positive duration: %q", v)
+		}
+		cfg.RedisLockTTL = d
+	}
+
+	if cfg.StoreType == StoreRedis {
+		if cfg.RedisAddr == "" {
+			return Config{}, errors.New("ECA_REDIS_ADDR must not be empty when ECA_STORE_TYPE is redis")
+		}
+		if cfg.RedisKeyPrefix == "" {
+			return Config{}, errors.New("ECA_REDIS_KEY_PREFIX must not be empty when ECA_STORE_TYPE is redis")
+		}
+	}
+
 	return cfg, nil
 }
 
@@ -106,5 +164,16 @@ func parseLogLevel(raw string) (slog.Level, error) {
 		return slog.LevelError, nil
 	default:
 		return slog.LevelInfo, fmt.Errorf("ECA_LOG_LEVEL must be debug, info, warn, or error: %q", raw)
+	}
+}
+
+func parseStoreType(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case StoreMemory:
+		return StoreMemory, nil
+	case StoreRedis:
+		return StoreRedis, nil
+	default:
+		return "", fmt.Errorf("ECA_STORE_TYPE must be memory or redis: %q", raw)
 	}
 }

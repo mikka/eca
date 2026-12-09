@@ -24,10 +24,10 @@ type stubService struct {
 }
 
 func (s *stubService) Start(context.Context) error { return s.startErr }
-func (s *stubService) Status() (store.RunStatus, error) {
+func (s *stubService) Status(context.Context) (store.RunStatus, error) {
 	return s.status, s.statusErr
 }
-func (s *stubService) TopSenders(limit int) ([]store.SenderCount, error) {
+func (s *stubService) TopSenders(_ context.Context, limit int) ([]store.SenderCount, error) {
 	s.lastLimit = limit
 	return s.senders, s.sendersErr
 }
@@ -126,8 +126,13 @@ func TestHandleStatusAndTopSenders(t *testing.T) {
 }
 
 func TestHealthAndReadinessProbes(t *testing.T) {
-	readiness := &stubReadiness{}
-	h := NewHandler(&stubService{}, WithReadinessChecker(readiness))
+	sourceCheck := &stubReadiness{}
+	storeCheck := &stubReadiness{}
+	h := NewHandler(
+		&stubService{},
+		WithReadinessChecker(sourceCheck),
+		WithReadinessChecker(storeCheck),
+	)
 
 	healthRec := httptest.NewRecorder()
 	h.ServeHTTP(healthRec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
@@ -141,14 +146,22 @@ func TestHealthAndReadinessProbes(t *testing.T) {
 		t.Fatalf("GET /readyz = %d, want 200", readyRec.Code)
 	}
 
-	readiness.err = errors.New("missing volume")
-	unhealthyRec := httptest.NewRecorder()
-	h.ServeHTTP(unhealthyRec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
-	if unhealthyRec.Code != http.StatusServiceUnavailable {
-		t.Fatalf("GET /readyz with error = %d, want 503", unhealthyRec.Code)
+	sourceCheck.err = errors.New("missing volume")
+	unhealthySourceRec := httptest.NewRecorder()
+	h.ServeHTTP(unhealthySourceRec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if unhealthySourceRec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("GET /readyz with source error = %d, want 503", unhealthySourceRec.Code)
 	}
 
-	readiness.err = nil
+	sourceCheck.err = nil
+	storeCheck.err = errors.New("redis unavailable")
+	unhealthyStoreRec := httptest.NewRecorder()
+	h.ServeHTTP(unhealthyStoreRec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if unhealthyStoreRec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("GET /readyz with store error = %d, want 503", unhealthyStoreRec.Code)
+	}
+
+	storeCheck.err = nil
 	h.SetReady(false)
 	drainingRec := httptest.NewRecorder()
 	h.ServeHTTP(drainingRec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
