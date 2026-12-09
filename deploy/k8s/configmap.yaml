@@ -7,6 +7,10 @@ metadata:
 data:
   ECA_ADDR: ":8080"
   ECA_DATA_PATH: "/data/maildir"
+  ECA_STORE_TYPE: "memory"
+  ECA_REDIS_ADDR: "eca-redis:6379"
+  ECA_REDIS_KEY_PREFIX: "eca"
+  ECA_REDIS_LOCK_TTL: "30s"
   ECA_WORKERS: "4"
   ECA_BATCH_SIZE: "500"
   ECA_LOG_LEVEL: "info"

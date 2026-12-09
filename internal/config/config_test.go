@@ -38,6 +38,21 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.ShutdownTimeout != 10*time.Second {
 		t.Errorf("ShutdownTimeout = %v, want 10s", cfg.ShutdownTimeout)
 	}
+	if cfg.StoreType != StoreMemory {
+		t.Errorf("StoreType = %q, want %q", cfg.StoreType, StoreMemory)
+	}
+	if cfg.RedisAddr != "localhost:6379" {
+		t.Errorf("RedisAddr = %q, want %q", cfg.RedisAddr, "localhost:6379")
+	}
+	if cfg.RedisDB != 0 {
+		t.Errorf("RedisDB = %d, want 0", cfg.RedisDB)
+	}
+	if cfg.RedisKeyPrefix != "eca" {
+		t.Errorf("RedisKeyPrefix = %q, want %q", cfg.RedisKeyPrefix, "eca")
+	}
+	if cfg.RedisLockTTL != 30*time.Second {
+		t.Errorf("RedisLockTTL = %v, want 30s", cfg.RedisLockTTL)
+	}
 }
 
 func TestLoadOverrides(t *testing.T) {
@@ -48,6 +63,12 @@ func TestLoadOverrides(t *testing.T) {
 		"ECA_BATCH_SIZE":       "250",
 		"ECA_LOG_LEVEL":        "DEBUG",
 		"ECA_SHUTDOWN_TIMEOUT": "30s",
+		"ECA_STORE_TYPE":       "REDIS",
+		"ECA_REDIS_ADDR":       "redis:6379",
+		"ECA_REDIS_PASSWORD":   "secret",
+		"ECA_REDIS_DB":         "2",
+		"ECA_REDIS_KEY_PREFIX": "enron",
+		"ECA_REDIS_LOCK_TTL":   "45s",
 	}))
 	if err != nil {
 		t.Fatalf("Load returned unexpected error: %v", err)
@@ -71,6 +92,24 @@ func TestLoadOverrides(t *testing.T) {
 	if cfg.ShutdownTimeout != 30*time.Second {
 		t.Errorf("ShutdownTimeout = %v, want 30s", cfg.ShutdownTimeout)
 	}
+	if cfg.StoreType != StoreRedis {
+		t.Errorf("StoreType = %q, want %q", cfg.StoreType, StoreRedis)
+	}
+	if cfg.RedisAddr != "redis:6379" {
+		t.Errorf("RedisAddr = %q, want %q", cfg.RedisAddr, "redis:6379")
+	}
+	if cfg.RedisPassword != "secret" {
+		t.Errorf("RedisPassword = %q, want %q", cfg.RedisPassword, "secret")
+	}
+	if cfg.RedisDB != 2 {
+		t.Errorf("RedisDB = %d, want 2", cfg.RedisDB)
+	}
+	if cfg.RedisKeyPrefix != "enron" {
+		t.Errorf("RedisKeyPrefix = %q, want %q", cfg.RedisKeyPrefix, "enron")
+	}
+	if cfg.RedisLockTTL != 45*time.Second {
+		t.Errorf("RedisLockTTL = %v, want 45s", cfg.RedisLockTTL)
+	}
 }
 
 func TestLoadInvalidValues(t *testing.T) {
@@ -86,6 +125,13 @@ func TestLoadInvalidValues(t *testing.T) {
 		{name: "invalid log level", env: map[string]string{"ECA_LOG_LEVEL": "trace"}},
 		{name: "zero shutdown timeout", env: map[string]string{"ECA_SHUTDOWN_TIMEOUT": "0s"}},
 		{name: "invalid shutdown timeout", env: map[string]string{"ECA_SHUTDOWN_TIMEOUT": "soon"}},
+		{name: "invalid store type", env: map[string]string{"ECA_STORE_TYPE": "sqlite"}},
+		{name: "empty redis addr when redis store", env: map[string]string{"ECA_STORE_TYPE": "redis", "ECA_REDIS_ADDR": "  "}},
+		{name: "empty redis prefix when redis store", env: map[string]string{"ECA_STORE_TYPE": "redis", "ECA_REDIS_KEY_PREFIX": ""}},
+		{name: "negative redis db", env: map[string]string{"ECA_REDIS_DB": "-1"}},
+		{name: "non-numeric redis db", env: map[string]string{"ECA_REDIS_DB": "one"}},
+		{name: "zero redis lock ttl", env: map[string]string{"ECA_REDIS_LOCK_TTL": "0s"}},
+		{name: "invalid redis lock ttl", env: map[string]string{"ECA_REDIS_LOCK_TTL": "never"}},
 	}
 
 	for _, tc := range cases {

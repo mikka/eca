@@ -18,6 +18,7 @@ import (
 const (
 	defaultBatchSize = 500
 	queueMultiplier  = 4
+	finishTimeout    = 5 * time.Second
 )
 
 // ErrAlreadyRunning indicates that an ingestion run is currently active.
@@ -33,15 +34,15 @@ type Source interface {
 
 // RunRepository manages ingestion lifecycle state and status snapshots.
 type RunRepository interface {
-	TryStart(startedAt time.Time) (bool, error)
-	Finish(state store.State, finishedAt time.Time, errMsg string) error
-	Status() (store.RunStatus, error)
+	TryStart(ctx context.Context, startedAt time.Time) (bool, error)
+	Finish(ctx context.Context, state store.State, finishedAt time.Time, errMsg string) error
+	Status(ctx context.Context) (store.RunStatus, error)
 }
 
 // SenderRepository records sender batches and queries top senders.
 type SenderRepository interface {
-	RecordBatch(batch store.Batch) error
-	TopSenders(limit int) ([]store.SenderCount, error)
+	RecordBatch(ctx context.Context, batch store.Batch) error
+	TopSenders(ctx context.Context, limit int) ([]store.SenderCount, error)
 }
 
 // Store composes run lifecycle storage and sender count storage.
@@ -161,7 +162,7 @@ func (s *Service) Start(ctx context.Context) error {
 		return ErrServiceClosed
 	}
 
-	started, err := s.store.TryStart(startedAt)
+	started, err := s.store.TryStart(ctx, startedAt)
 	if err != nil {
 		s.mu.Unlock()
 		return fmt.Errorf("cannot start ingestion run: %w", err)
@@ -182,13 +183,13 @@ func (s *Service) Start(ctx context.Context) error {
 }
 
 // Status returns the current ingestion state and message totals.
-func (s *Service) Status() (store.RunStatus, error) {
-	return s.store.Status()
+func (s *Service) Status(ctx context.Context) (store.RunStatus, error) {
+	return s.store.Status(ctx)
 }
 
 // TopSenders returns at most limit top senders from the store.
-func (s *Service) TopSenders(limit int) ([]store.SenderCount, error) {
-	return s.store.TopSenders(limit)
+func (s *Service) TopSenders(ctx context.Context, limit int) ([]store.SenderCount, error) {
+	return s.store.TopSenders(ctx, limit)
 }
 
 // Close stops any active ingestion run and waits for all workers to exit.
@@ -266,12 +267,15 @@ func (s *Service) run(startedAt time.Time) {
 		errMsg = runErr.Error()
 	}
 
-	if finishErr := s.store.Finish(finalState, finishedAt, errMsg); finishErr != nil {
+	finishCtx, cancelFinish := context.WithTimeout(context.Background(), finishTimeout)
+	defer cancelFinish()
+
+	if finishErr := s.store.Finish(finishCtx, finalState, finishedAt, errMsg); finishErr != nil {
 		s.logger.Error("cannot save ingestion finish state", "error", finishErr)
 	}
 	s.observer.OnIngestionFinish(finalState, duration)
 
-	status, _ := s.store.Status()
+	status, _ := s.store.Status(finishCtx)
 	if finalState == store.StateCompleted {
 		s.logger.Info("ingestion completed",
 			"total_messages", status.TotalMessages,
@@ -303,7 +307,7 @@ func (s *Service) work(ctx context.Context, jobs <-chan source.Entry) error {
 			Failed:    failed,
 			Senders:   senders,
 		}
-		if err := s.store.RecordBatch(batch); err != nil {
+		if err := s.store.RecordBatch(ctx, batch); err != nil {
 			return fmt.Errorf("cannot record batch: %w", err)
 		}
 		s.observer.OnBatchRecorded(processed, failed)

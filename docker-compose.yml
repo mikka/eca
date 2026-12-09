@@ -1,0 +1,41 @@
+services:
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec"]
+    ports:
+      - "127.0.0.1:${ECA_REDIS_PORT:-6379}:6379"
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+
+  eca:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: eca:latest
+    depends_on:
+      redis:
+        condition: service_healthy
+    ports:
+      - "${ECA_PORT:-8080}:8080"
+    environment:
+      ECA_ADDR: ":8080"
+      ECA_DATA_PATH: "/data/maildir"
+      ECA_STORE_TYPE: "${ECA_STORE_TYPE:-redis}"
+      ECA_REDIS_ADDR: "redis:6379"
+      ECA_REDIS_KEY_PREFIX: "eca"
+      ECA_REDIS_LOCK_TTL: "30s"
+      ECA_WORKERS: "${ECA_WORKERS:-8}"
+      ECA_BATCH_SIZE: "${ECA_BATCH_SIZE:-500}"
+      ECA_LOG_LEVEL: "${ECA_LOG_LEVEL:-info}"
+    volumes:
+      - ${ECA_DATA_HOST_PATH:-./data}:/data:ro
+    restart: unless-stopped
+
+volumes:
+  redis-data:
