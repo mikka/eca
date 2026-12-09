@@ -42,7 +42,7 @@ func TestExtractSender(t *testing.T) {
 			want: "jarnold@enron.com",
 		},
 		{
-			name: "malformed display name with valid angle address",
+			name:  "malformed display name with valid angle address",
 			input: "From: Doe, John (Enron) <john.doe@enron.com>\r\n\r\nBody",
 			want:  "john.doe@enron.com",
 		},
