@@ -39,7 +39,7 @@ func TestDirSourceEmitAndCheck(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		defer rc.Close()
+		defer func() { _ = rc.Close() }()
 
 		data, err := io.ReadAll(rc)
 		if err != nil {
@@ -147,7 +147,7 @@ func createTestArchive(t *testing.T, archivePath string, files map[string]string
 	if err != nil {
 		t.Fatalf("Create archive failed: %v", err)
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	gzw := gzip.NewWriter(f)
 	tw := tar.NewWriter(gzw)
