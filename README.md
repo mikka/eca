@@ -9,7 +9,7 @@ It exposes an HTTP API to start ingestion, check progress, and get the 10 top se
 * Reads an extracted mailbox directory or a `.tar.gz` archive.
 * Uses a bounded worker pool to parse emails and deduplicate duplicate copies across folders.
 * Supports both in-memory storage (default) and Redis storage (`ECA_STORE_TYPE=redis`).
-* Uses Redis Sorted Sets, pipelined batch writes, and atomic Lua lock leases for crash recovery.
+* Uses Redis Sorted Sets and fenced Lua scripts with expiring lock leases to prevent stale locks and split-brain writes.
 * Exposes `/healthz`, `/readyz`, and Prometheus `/metrics` endpoints.
 * Writes structured JSON logs to standard output.
 * Stops gracefully on `SIGINT` and `SIGTERM`.
@@ -144,6 +144,14 @@ Because `Message-ID` deduplication removes zero duplicates in this dataset, `eca
 * Folder-specific headers (`Message-ID`, `X-Folder`, `X-Origin`, and `X-FileName`) do not affect the fingerprint.
 * `MemoryStore` tracks seen fingerprints in a map, and `RedisStore` deduplicates atomically in a Redis Set (`<prefix>:seen`) via a Lua script.
 * `GET /status` reports unique messages in `total_messages` and skipped copies in `duplicate_messages`.
+
+## Limitations and Trade-Offs
+
+* **No Mid-Run Checkpoints:** If the service crashes during ingestion, the Redis lock lease expires after `ECA_REDIS_LOCK_TTL`.
+  `GET /status` then reports `failed`, and the next `POST /start` clears prior keys and starts again from zero.
+  Full ingestion of all 517,401 files completes in roughly 24 seconds, and `.tar.gz` streams do not support random seeks.
+  A full restart keeps counts exact and avoids checkpoint complexity.
+  For much larger datasets, split mailboxes into partitions in a durable queue with per-partition checkpoints.
 
 ## Architecture
 
