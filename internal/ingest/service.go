@@ -229,14 +229,12 @@ func (s *Service) run(startedAt time.Time) {
 		cancelRun()
 	}
 
-	for i := 0; i < s.workers; i++ {
-		workerWG.Add(1)
-		go func() {
-			defer workerWG.Done()
+	for range s.workers {
+		workerWG.Go(func() {
 			if err := s.work(runCtx, jobs); err != nil {
 				recordFatal(err)
 			}
-		}()
+		})
 	}
 
 	emitErr := s.src.Emit(runCtx, func(entry source.Entry) error {
