@@ -22,20 +22,34 @@ const (
 
 // RunStatus holds a snapshot of ingestion progress and totals.
 type RunStatus struct {
-	State          State      `json:"state"`
-	Finished       bool       `json:"finished"`
-	TotalMessages  int64      `json:"total_messages"`
-	FailedMessages int64      `json:"failed_messages"`
-	StartedAt      *time.Time `json:"started_at"`
-	FinishedAt     *time.Time `json:"finished_at"`
-	Error          string     `json:"error"`
+	State             State      `json:"state"`
+	Finished          bool       `json:"finished"`
+	TotalMessages     int64      `json:"total_messages"`
+	DuplicateMessages int64      `json:"duplicate_messages"`
+	FailedMessages    int64      `json:"failed_messages"`
+	StartedAt         *time.Time `json:"started_at"`
+	FinishedAt        *time.Time `json:"finished_at"`
+	Error             string     `json:"error"`
 }
 
-// Batch holds aggregated counts from a worker before storage.
+// MessageRecord pairs a deduplication fingerprint with a normalized sender address.
+type MessageRecord struct {
+	Fingerprint string
+	Sender      string
+}
+
+// Batch holds parsed messages and error counts from a worker before storage.
 type Batch struct {
-	Processed int64
-	Failed    int64
-	Senders   map[string]int64
+	Messages   []MessageRecord
+	Duplicates int64
+	Failed     int64
+}
+
+// BatchResult reports exact counts applied by the store after deduplication.
+type BatchResult struct {
+	Processed  int64
+	Duplicates int64
+	Failed     int64
 }
 
 // SenderCount pairs a normalized sender email address with its message count.
@@ -46,14 +60,16 @@ type SenderCount struct {
 
 // MemoryStore stores ingestion status and sender counts safely in memory.
 type MemoryStore struct {
-	mu             sync.RWMutex
-	state          State
-	totalMessages  int64
-	failedMessages int64
-	startedAt      *time.Time
-	finishedAt     *time.Time
-	errMsg         string
-	senders        map[string]int64
+	mu                sync.RWMutex
+	state             State
+	totalMessages     int64
+	duplicateMessages int64
+	failedMessages    int64
+	startedAt         *time.Time
+	finishedAt        *time.Time
+	errMsg            string
+	senders           map[string]int64
+	seen              map[string]struct{}
 }
 
 // NewMemoryStore creates an initialized MemoryStore in the idle state.
@@ -61,6 +77,7 @@ func NewMemoryStore() *MemoryStore {
 	return &MemoryStore{
 		state:   StateIdle,
 		senders: make(map[string]int64),
+		seen:    make(map[string]struct{}),
 	}
 }
 
@@ -91,29 +108,48 @@ func (s *MemoryStore) TryStart(ctx context.Context, startedAt time.Time) (bool, 
 	ts := startedAt.UTC()
 	s.state = StateRunning
 	s.totalMessages = 0
+	s.duplicateMessages = 0
 	s.failedMessages = 0
 	s.startedAt = &ts
 	s.finishedAt = nil
 	s.errMsg = ""
 	s.senders = make(map[string]int64)
+	s.seen = make(map[string]struct{})
 	return true, nil
 }
 
-// RecordBatch adds processed totals, failed totals, and sender counts atomically.
-func (s *MemoryStore) RecordBatch(ctx context.Context, batch Batch) error {
+// RecordBatch deduplicates messages and updates counters and sender totals atomically.
+func (s *MemoryStore) RecordBatch(ctx context.Context, batch Batch) (BatchResult, error) {
 	if err := ctx.Err(); err != nil {
-		return err
+		return BatchResult{}, err
 	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	s.totalMessages += batch.Processed
-	s.failedMessages += batch.Failed
-	for sender, count := range batch.Senders {
-		s.senders[sender] += count
+	var processed int64
+	dups := batch.Duplicates
+	for _, msg := range batch.Messages {
+		if msg.Fingerprint != "" {
+			if _, exists := s.seen[msg.Fingerprint]; exists {
+				dups++
+				continue
+			}
+			s.seen[msg.Fingerprint] = struct{}{}
+		}
+		processed++
+		s.senders[msg.Sender]++
 	}
-	return nil
+
+	s.totalMessages += processed
+	s.duplicateMessages += dups
+	s.failedMessages += batch.Failed
+
+	return BatchResult{
+		Processed:  processed,
+		Duplicates: dups,
+		Failed:     batch.Failed,
+	}, nil
 }
 
 // Finish marks the current ingestion run as completed or failed.
@@ -142,13 +178,14 @@ func (s *MemoryStore) Status(ctx context.Context) (RunStatus, error) {
 	defer s.mu.RUnlock()
 
 	return RunStatus{
-		State:          s.state,
-		Finished:       s.state == StateCompleted,
-		TotalMessages:  s.totalMessages,
-		FailedMessages: s.failedMessages,
-		StartedAt:      copyTimePtr(s.startedAt),
-		FinishedAt:     copyTimePtr(s.finishedAt),
-		Error:          s.errMsg,
+		State:             s.state,
+		Finished:          s.state == StateCompleted,
+		TotalMessages:     s.totalMessages,
+		DuplicateMessages: s.duplicateMessages,
+		FailedMessages:    s.failedMessages,
+		StartedAt:         copyTimePtr(s.startedAt),
+		FinishedAt:        copyTimePtr(s.finishedAt),
+		Error:             s.errMsg,
 	}, nil
 }
 

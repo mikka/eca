@@ -87,3 +87,54 @@ func TestExtractSender(t *testing.T) {
 		})
 	}
 }
+
+func TestParseFingerprintDeduplication(t *testing.T) {
+	copySent := "Message-ID: <111.JavaMail.evans@thyme>\r\n" +
+		"Date: Thu, 16 Nov 2000 09:30:00 -0800 (PST)\r\n" +
+		"From: Kay.Mann@enron.com\r\n" +
+		"Subject: Deal\r\n" +
+		" Status\r\n" +
+		"X-Folder: \\Kay_Mann\\Sent\r\n" +
+		"X-Origin: Mann-K\r\n\r\n" +
+		"Line 1\r\nLine 2\r\n"
+
+	copyAllDocs := "Message-ID: <999.JavaMail.evans@thyme>\n" +
+		"Date: Thu, 16 Nov 2000 09:30:00 -0800 (PST)\n" +
+		"From: \"Kay Mann\" <kay.mann@enron.com>\n" +
+		"Subject: Deal Status\n" +
+		"X-Folder: \\Kay_Mann\\All documents\n" +
+		"X-Origin: Mann-K\n\n" +
+		"Line 1\nLine 2\n"
+
+	differentBody := "Message-ID: <888.JavaMail.evans@thyme>\n" +
+		"Date: Thu, 16 Nov 2000 09:30:00 -0800 (PST)\n" +
+		"From: kay.mann@enron.com\n" +
+		"Subject: Deal Status\n\n" +
+		"Line 1\nDifferent line\n"
+
+	m1, err := Parse(strings.NewReader(copySent))
+	if err != nil {
+		t.Fatalf("Parse copySent error: %v", err)
+	}
+	m2, err := Parse(strings.NewReader(copyAllDocs))
+	if err != nil {
+		t.Fatalf("Parse copyAllDocs error: %v", err)
+	}
+	m3, err := Parse(strings.NewReader(differentBody))
+	if err != nil {
+		t.Fatalf("Parse differentBody error: %v", err)
+	}
+
+	if m1.Sender != "kay.mann@enron.com" || m2.Sender != "kay.mann@enron.com" {
+		t.Fatalf("unexpected senders: %q, %q", m1.Sender, m2.Sender)
+	}
+	if len(m1.Fingerprint) != 32 {
+		t.Fatalf("fingerprint len = %d, want 32", len(m1.Fingerprint))
+	}
+	if m1.Fingerprint != m2.Fingerprint {
+		t.Errorf("folder copies produced different fingerprints: %q vs %q", m1.Fingerprint, m2.Fingerprint)
+	}
+	if m1.Fingerprint == m3.Fingerprint {
+		t.Errorf("messages with different bodies collided on fingerprint %q", m1.Fingerprint)
+	}
+}

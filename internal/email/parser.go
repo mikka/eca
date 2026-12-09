@@ -1,20 +1,38 @@
-// Package email parses sender addresses from email message headers.
+// Package email parses sender addresses and content fingerprints from email messages.
 package email
 
 import (
 	"bufio"
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
+	"hash"
 	"io"
 	"net/mail"
 	"strings"
 	"sync"
 )
 
-const readerBufSize = 4096
+const (
+	readerBufSize  = 4096
+	bodyBufSize    = 8192
+	fingerprintLen = 16 // 128-bit truncated SHA-256 digest.
+)
 
 // ErrMissingSender indicates that an email message has no valid From header.
 var ErrMissingSender = errors.New("email does not contain a valid sender address")
+
+// Message holds the normalized sender address and content deduplication fingerprint.
+//
+// Deduplication uses a SHA-256 fingerprint over normalized From, Date, Subject,
+// and body rather than Message-ID. The Enron 2015 JavaMail export assigns a
+// unique Message-ID to every exported file copy across folders, so Message-ID
+// deduplication removes zero duplicates in that corpus.
+type Message struct {
+	Sender      string
+	Fingerprint string
+}
 
 var readerPool = sync.Pool{
 	New: func() any {
@@ -22,9 +40,25 @@ var readerPool = sync.Pool{
 	},
 }
 
-// ExtractSender reads headers from r and returns the normalized sender address.
-// It stops reading as soon as the From header finishes or the header section ends.
-func ExtractSender(r io.Reader) (string, error) {
+var bodyBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, bodyBufSize)
+		return &b
+	},
+}
+
+type headerKind uint8
+
+const (
+	headerNone headerKind = iota
+	headerFrom
+	headerDate
+	headerSubject
+)
+
+// Parse reads headers and body from r and returns the normalized sender and
+// a 128-bit hex content fingerprint for deduplication.
+func Parse(r io.Reader) (Message, error) {
 	br := readerPool.Get().(*bufio.Reader)
 	br.Reset(r)
 	defer func() {
@@ -32,13 +66,20 @@ func ExtractSender(r io.Reader) (string, error) {
 		readerPool.Put(br)
 	}()
 
-	var fromBuf strings.Builder
-	collecting := false
+	var (
+		fromBuf    strings.Builder
+		dateBuf    strings.Builder
+		subjectBuf strings.Builder
+		hasFrom    bool
+		hasDate    bool
+		hasSubject bool
+		active     = headerNone
+	)
 
 	for {
 		chunk, err := br.ReadSlice('\n')
 		if err != nil && !errors.Is(err, bufio.ErrBufferFull) && !errors.Is(err, io.EOF) {
-			return "", err
+			return Message{}, err
 		}
 		if len(chunk) == 0 && errors.Is(err, io.EOF) {
 			break
@@ -46,18 +87,16 @@ func ExtractSender(r io.Reader) (string, error) {
 
 		isFull := !errors.Is(err, bufio.ErrBufferFull)
 
-		if collecting {
-			if len(chunk) > 0 && (chunk[0] == ' ' || chunk[0] == '\t') {
-				fromBuf.WriteByte(' ')
-				appendChunk(&fromBuf, chunk, isFull, br)
-				if errors.Is(err, io.EOF) {
-					break
-				}
-				continue
+		if active != headerNone && len(chunk) > 0 && (chunk[0] == ' ' || chunk[0] == '\t') {
+			dst := headerBuilder(active, &fromBuf, &dateBuf, &subjectBuf)
+			dst.WriteByte(' ')
+			appendChunk(dst, chunk, isFull, br)
+			if errors.Is(err, io.EOF) {
+				break
 			}
-			// A non-indented line ends the folded From header.
-			break
+			continue
 		}
+		active = headerNone
 
 		trimmed := trimLineEnding(chunk)
 		if len(trimmed) == 0 && isFull {
@@ -65,21 +104,33 @@ func ExtractSender(r io.Reader) (string, error) {
 			break
 		}
 
-		if hasFromPrefix(trimmed) {
-			collecting = true
+		switch {
+		case !hasFrom && hasPrefixFold(trimmed, "from:"):
+			hasFrom = true
+			active = headerFrom
 			fromBuf.Write(bytes.TrimSpace(trimmed[5:]))
 			if !isFull {
 				appendRemainder(&fromBuf, br)
 			}
-			if errors.Is(err, io.EOF) {
-				break
+		case !hasDate && hasPrefixFold(trimmed, "date:"):
+			hasDate = true
+			active = headerDate
+			dateBuf.Write(bytes.TrimSpace(trimmed[5:]))
+			if !isFull {
+				appendRemainder(&dateBuf, br)
 			}
-			continue
-		}
-
-		if !isFull {
-			if drainErr := drainLine(br); drainErr != nil && !errors.Is(drainErr, io.EOF) {
-				return "", drainErr
+		case !hasSubject && hasPrefixFold(trimmed, "subject:"):
+			hasSubject = true
+			active = headerSubject
+			subjectBuf.Write(bytes.TrimSpace(trimmed[8:]))
+			if !isFull {
+				appendRemainder(&subjectBuf, br)
+			}
+		default:
+			if !isFull {
+				if drainErr := drainLine(br); drainErr != nil && !errors.Is(drainErr, io.EOF) {
+					return Message{}, drainErr
+				}
 			}
 		}
 
@@ -88,10 +139,100 @@ func ExtractSender(r io.Reader) (string, error) {
 		}
 	}
 
-	if !collecting {
-		return "", ErrMissingSender
+	if !hasFrom {
+		return Message{}, ErrMissingSender
 	}
-	return normalizeSender(fromBuf.String())
+
+	sender, err := normalizeSender(fromBuf.String())
+	if err != nil {
+		return Message{}, err
+	}
+
+	h := sha256.New()
+	_, _ = h.Write([]byte("from:"))
+	_, _ = h.Write([]byte(sender))
+	_, _ = h.Write([]byte("\x00date:"))
+	_, _ = h.Write([]byte(strings.TrimSpace(dateBuf.String())))
+	_, _ = h.Write([]byte("\x00subject:"))
+	_, _ = h.Write([]byte(strings.TrimSpace(subjectBuf.String())))
+	_, _ = h.Write([]byte("\x00body:"))
+
+	if err := hashNormalizedBody(h, br); err != nil {
+		return Message{}, err
+	}
+
+	var sum [sha256.Size]byte
+	h.Sum(sum[:0])
+
+	return Message{
+		Sender:      sender,
+		Fingerprint: hex.EncodeToString(sum[:fingerprintLen]),
+	}, nil
+}
+
+// ExtractSender reads headers from r and returns the normalized sender address.
+func ExtractSender(r io.Reader) (string, error) {
+	msg, err := Parse(r)
+	if err != nil {
+		return "", err
+	}
+	return msg.Sender, nil
+}
+
+func headerBuilder(k headerKind, fromBuf, dateBuf, subjectBuf *strings.Builder) *strings.Builder {
+	switch k {
+	case headerFrom:
+		return fromBuf
+	case headerDate:
+		return dateBuf
+	case headerSubject:
+		return subjectBuf
+	default:
+		return nil
+	}
+}
+
+// hashNormalizedBody hashes all remaining bytes from br while converting CRLF to LF.
+func hashNormalizedBody(h hash.Hash, br *bufio.Reader) error {
+	bufPtr := bodyBufPool.Get().(*[]byte)
+	buf := *bufPtr
+	defer bodyBufPool.Put(bufPtr)
+
+	pendingCR := false
+	for {
+		n, err := br.Read(buf)
+		if n > 0 {
+			chunk := buf[:n]
+			start := 0
+			for i := range n {
+				if pendingCR {
+					if chunk[i] != '\n' {
+						_, _ = h.Write([]byte{'\r'})
+					}
+					pendingCR = false
+				}
+				if chunk[i] == '\r' {
+					if i > start {
+						_, _ = h.Write(chunk[start:i])
+					}
+					pendingCR = true
+					start = i + 1
+				}
+			}
+			if start < n {
+				_, _ = h.Write(chunk[start:n])
+			}
+		}
+		if errors.Is(err, io.EOF) {
+			if pendingCR {
+				_, _ = h.Write([]byte{'\r'})
+			}
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
 }
 
 func appendChunk(dst *strings.Builder, first []byte, isFull bool, br *bufio.Reader) {
@@ -131,15 +272,20 @@ func trimLineEnding(b []byte) []byte {
 	return b[:n]
 }
 
-func hasFromPrefix(line []byte) bool {
-	if len(line) < 5 {
+func hasPrefixFold(line []byte, lowerPrefix string) bool {
+	if len(line) < len(lowerPrefix) {
 		return false
 	}
-	return (line[0] == 'F' || line[0] == 'f') &&
-		(line[1] == 'R' || line[1] == 'r') &&
-		(line[2] == 'O' || line[2] == 'o') &&
-		(line[3] == 'M' || line[3] == 'm') &&
-		line[4] == ':'
+	for i := range len(lowerPrefix) {
+		c := line[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != lowerPrefix[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func normalizeSender(raw string) (string, error) {

@@ -7,7 +7,7 @@ It exposes an HTTP API to start ingestion, check progress, and get the 10 top se
 ## Features
 
 * Reads an extracted mailbox directory or a `.tar.gz` archive.
-* Uses a bounded worker pool to scan only email headers.
+* Uses a bounded worker pool to parse emails and deduplicate duplicate copies across folders.
 * Supports both in-memory storage (default) and Redis storage (`ECA_STORE_TYPE=redis`).
 * Uses Redis Sorted Sets, pipelined batch writes, and atomic Lua lock leases for crash recovery.
 * Exposes `/healthz`, `/readyz`, and Prometheus `/metrics` endpoints.
@@ -110,7 +110,8 @@ Response fields:
 
 * `finished`: `true` if the run completed without fatal errors; `false` otherwise.
 * `state`: `idle`, `running`, `completed`, or `failed`.
-* `total_messages`: Number of valid email messages processed.
+* `total_messages`: Number of unique valid email messages processed.
+* `duplicate_messages`: Number of duplicate email copies skipped.
 * `failed_messages`: Number of unreadable files or files without a `From` header.
 * `started_at`: UTC start timestamp or `null`.
 * `finished_at`: UTC finish timestamp or `null`.
@@ -131,6 +132,18 @@ The endpoint returns up to 10 senders sorted by count descending, then sender ad
 * `GET /healthz`: Returns HTTP `200` while the process runs.
 * `GET /readyz`: Returns HTTP `200` if the data source and store are ready and the server is not in shutdown.
 * `GET /metrics`: Returns Prometheus text metrics (`version=0.0.4`).
+
+## Deduplication
+
+The Enron Email 2015 dataset stores duplicate copies of the same email across folders such as `sent`, `sent_items`, `_sent_mail`, `all_documents`, `discussion_threads`, and recipient `inbox`.
+
+The JavaMail exporter assigned a unique `Message-ID` header to every exported file (`517,401` unique values across `517,401` files).
+Because `Message-ID` deduplication removes zero duplicates in this dataset, `eca` deduplicates by content fingerprint instead:
+
+* The parser computes a 128-bit `SHA-256` hash over normalized `From`, `Date`, `Subject`, and line-ending-normalized body bytes.
+* Folder-specific headers (`Message-ID`, `X-Folder`, `X-Origin`, and `X-FileName`) do not affect the fingerprint.
+* `MemoryStore` tracks seen fingerprints in a map, and `RedisStore` deduplicates atomically in a Redis Set (`<prefix>:seen`) via a Lua script.
+* `GET /status` reports unique messages in `total_messages` and skipped copies in `duplicate_messages`.
 
 ## Architecture
 
