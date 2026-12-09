@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math"
@@ -19,6 +20,9 @@ import (
 
 	"github.com/mikka/eca/internal/store"
 )
+
+// ErrLockLost indicates that the active Redis run lock expired or moved to another runner.
+var ErrLockLost = errors.New("redis run lock lost")
 
 const (
 	defaultKeyPrefix = "eca"
@@ -46,12 +50,16 @@ return 1
 `)
 
 var recordBatchScript = goredis.NewScript(`
-local failed = tonumber(ARGV[1]) or 0
-local dups = tonumber(ARGV[2]) or 0
+if ARGV[1] == "" or redis.call("GET", KEYS[4]) ~= ARGV[1] then
+	return {-1, 0}
+end
+
+local failed = tonumber(ARGV[2]) or 0
+local dups = tonumber(ARGV[3]) or 0
 local processed = 0
 local senderCounts = {}
 
-for i = 3, #ARGV, 2 do
+for i = 4, #ARGV, 2 do
 	local fp = ARGV[i]
 	local sender = ARGV[i + 1]
 	if fp == "" or redis.call("SADD", KEYS[3], fp) == 1 then
@@ -86,14 +94,15 @@ return 0
 `)
 
 var finishScript = goredis.NewScript(`
+if ARGV[1] == "" or redis.call("GET", KEYS[1]) ~= ARGV[1] then
+	return 0
+end
 redis.call("HSET", KEYS[2],
 	"state", ARGV[2],
 	"finished_at", ARGV[3],
 	"error", ARGV[4]
 )
-if ARGV[1] ~= "" and redis.call("GET", KEYS[1]) == ARGV[1] then
-	redis.call("DEL", KEYS[1])
-end
+redis.call("DEL", KEYS[1])
 return 1
 `)
 
@@ -205,6 +214,7 @@ func (s *Store) TryStart(ctx context.Context, startedAt time.Time) (bool, error)
 }
 
 // RecordBatch deduplicates messages and updates totals and sender rankings atomically.
+// If this store no longer owns the active run lock, RecordBatch returns ErrLockLost.
 func (s *Store) RecordBatch(ctx context.Context, batch store.Batch) (store.BatchResult, error) {
 	if err := ctx.Err(); err != nil {
 		return store.BatchResult{}, err
@@ -213,8 +223,13 @@ func (s *Store) RecordBatch(ctx context.Context, batch store.Batch) (store.Batch
 		return store.BatchResult{}, nil
 	}
 
-	args := make([]any, 0, 2+len(batch.Messages)*2)
-	args = append(args, batch.Failed, batch.Duplicates)
+	token := s.currentToken()
+	if token == "" {
+		return store.BatchResult{}, ErrLockLost
+	}
+
+	args := make([]any, 0, 3+len(batch.Messages)*2)
+	args = append(args, token, batch.Failed, batch.Duplicates)
 	for _, msg := range batch.Messages {
 		args = append(args, msg.Fingerprint, msg.Sender)
 	}
@@ -222,7 +237,7 @@ func (s *Store) RecordBatch(ctx context.Context, batch store.Batch) (store.Batch
 	counts, err := recordBatchScript.Run(
 		ctx,
 		s.client,
-		[]string{s.runKey(), s.sendersKey(), s.seenKey()},
+		[]string{s.runKey(), s.sendersKey(), s.seenKey(), s.lockKey()},
 		args...,
 	).Int64Slice()
 	if err != nil {
@@ -230,6 +245,10 @@ func (s *Store) RecordBatch(ctx context.Context, batch store.Batch) (store.Batch
 	}
 	if len(counts) != 2 {
 		return store.BatchResult{}, fmt.Errorf("unexpected redis batch result length: %d", len(counts))
+	}
+	if counts[0] < 0 {
+		_ = s.stopHeartbeatAndTakeToken()
+		return store.BatchResult{}, ErrLockLost
 	}
 
 	return store.BatchResult{
@@ -240,14 +259,18 @@ func (s *Store) RecordBatch(ctx context.Context, batch store.Batch) (store.Batch
 }
 
 // Finish writes the final run state and releases the run lock.
+// If this store no longer owns the active run lock, Finish returns ErrLockLost without modifying Redis.
 func (s *Store) Finish(ctx context.Context, state store.State, finishedAt time.Time, errMsg string) error {
 	token := s.stopHeartbeatAndTakeToken()
 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if token == "" {
+		return ErrLockLost
+	}
 
-	err := finishScript.Run(
+	updated, err := finishScript.Run(
 		ctx,
 		s.client,
 		[]string{s.lockKey(), s.runKey()},
@@ -255,9 +278,12 @@ func (s *Store) Finish(ctx context.Context, state store.State, finishedAt time.T
 		string(state),
 		finishedAt.UTC().Format(time.RFC3339Nano),
 		errMsg,
-	).Err()
+	).Int()
 	if err != nil {
 		return fmt.Errorf("cannot finish redis ingestion run: %w", err)
+	}
+	if updated == 0 {
+		return ErrLockLost
 	}
 	return nil
 }
@@ -391,6 +417,20 @@ func (s *Store) lockKey() string    { return s.prefix + ":run:lock" }
 func (s *Store) sendersKey() string { return s.prefix + ":senders" }
 func (s *Store) seenKey() string    { return s.prefix + ":seen" }
 
+func (s *Store) currentToken() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.activeToken
+}
+
+func (s *Store) clearTokenIfMatch(token string) {
+	s.mu.Lock()
+	if s.activeToken == token {
+		s.activeToken = ""
+	}
+	s.mu.Unlock()
+}
+
 func (s *Store) startHeartbeat(token string) {
 	_ = s.stopHeartbeatAndTakeToken()
 
@@ -453,6 +493,7 @@ func (s *Store) runHeartbeat(ctx context.Context, done chan struct{}, token stri
 				continue
 			}
 			if renewed == 0 {
+				s.clearTokenIfMatch(token)
 				s.logger.Warn("redis run lock lost during heartbeat")
 				return
 			}

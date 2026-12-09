@@ -2,6 +2,7 @@ package redis
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"sync"
@@ -202,6 +203,85 @@ func TestRedisStoreLockLeaseExpiryRecovery(t *testing.T) {
 	recovered, err := st.TryStart(ctx, time.Now())
 	if err != nil || !recovered {
 		t.Fatalf("TryStart after lease expiry = (%v, %v), want (true, nil)", recovered, err)
+	}
+}
+
+func TestRedisStoreFencingPreventsSplitBrain(t *testing.T) {
+	ctx := context.Background()
+	mr := miniredis.RunT(t)
+
+	clientA := goredis.NewClient(&goredis.Options{Addr: mr.Addr()})
+	runnerA := NewStore(clientA, WithKeyPrefix("fence"), WithLockTTL(2*time.Second))
+	t.Cleanup(func() { _ = runnerA.Close() })
+
+	clientB := goredis.NewClient(&goredis.Options{Addr: mr.Addr()})
+	runnerB := NewStore(clientB, WithKeyPrefix("fence"), WithLockTTL(5*time.Second))
+	t.Cleanup(func() { _ = runnerB.Close() })
+
+	// Runner A starts and records a batch.
+	startedA, err := runnerA.TryStart(ctx, time.Now())
+	if err != nil || !startedA {
+		t.Fatalf("runnerA TryStart = (%v, %v), want (true, nil)", startedA, err)
+	}
+	if _, err := runnerA.RecordBatch(ctx, store.Batch{
+		Messages: []store.MessageRecord{{Fingerprint: "fp-a1", Sender: "a@enron.com"}},
+	}); err != nil {
+		t.Fatalf("runnerA first RecordBatch error: %v", err)
+	}
+
+	// Simulate runner A stalling so its lease expires without clearing its activeToken.
+	runnerA.mu.Lock()
+	cancelA := runnerA.stopHeartbeat
+	doneA := runnerA.heartbeatDone
+	runnerA.stopHeartbeat = nil
+	runnerA.heartbeatDone = nil
+	runnerA.mu.Unlock()
+	cancelA()
+	<-doneA
+
+	mr.FastForward(3 * time.Second)
+
+	// Runner B takes over with a new run.
+	startedB, err := runnerB.TryStart(ctx, time.Now())
+	if err != nil || !startedB {
+		t.Fatalf("runnerB TryStart = (%v, %v), want (true, nil)", startedB, err)
+	}
+	if _, err := runnerB.RecordBatch(ctx, store.Batch{
+		Messages: []store.MessageRecord{{Fingerprint: "fp-b1", Sender: "b@enron.com"}},
+	}); err != nil {
+		t.Fatalf("runnerB RecordBatch error: %v", err)
+	}
+
+	// Stale runner A attempts to write a batch and finish; both must fail with ErrLockLost.
+	if _, err := runnerA.RecordBatch(ctx, store.Batch{
+		Messages: []store.MessageRecord{{Fingerprint: "fp-a2", Sender: "a@enron.com"}},
+		Failed:   5,
+	}); !errors.Is(err, ErrLockLost) {
+		t.Fatalf("stale runnerA RecordBatch error = %v, want ErrLockLost", err)
+	}
+	if err := runnerA.Finish(ctx, store.StateFailed, time.Now(), "stale error"); !errors.Is(err, ErrLockLost) {
+		t.Fatalf("stale runnerA Finish error = %v, want ErrLockLost", err)
+	}
+
+	// Runner B's run state and data must remain completely uncorrupted.
+	status, err := runnerB.Status(ctx)
+	if err != nil {
+		t.Fatalf("runnerB Status error: %v", err)
+	}
+	if status.State != store.StateRunning || status.TotalMessages != 1 || status.FailedMessages != 0 || status.Error != "" {
+		t.Fatalf("runnerB status after stale runnerA writes = %+v, want running with total=1 failed=0", status)
+	}
+
+	if err := runnerB.Finish(ctx, store.StateCompleted, time.Now(), ""); err != nil {
+		t.Fatalf("runnerB Finish error: %v", err)
+	}
+
+	top, err := runnerB.TopSenders(ctx, 10)
+	if err != nil {
+		t.Fatalf("runnerB TopSenders error: %v", err)
+	}
+	if len(top) != 1 || top[0].Sender != "b@enron.com" || top[0].Count != 1 {
+		t.Fatalf("runnerB TopSenders = %+v, want only b@enron.com:1", top)
 	}
 }
 
