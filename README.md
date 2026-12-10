@@ -19,11 +19,17 @@ It exposes an HTTP API to start ingestion, check progress, and get the 10 top se
 ### Run with In-Memory Store
 
 1. Check that Go is installed.
-2. Put the extracted dataset in `./data/maildir` or point `ECA_DATA_PATH` to a `.tar.gz` file.
+2. Download the dataset archive with `make fetch-data`, or put the extracted dataset in `./data/maildir`.
 3. Run the service:
 
 ```bash
 go run ./cmd/eca
+```
+
+To run directly against the downloaded `.tar.gz` archive:
+
+```bash
+ECA_DATA_PATH=./data/enron_mail_20150507.tar.gz make run
 ```
 
 ### Run with Docker Compose and Redis
@@ -159,7 +165,7 @@ Each package has one responsibility:
 
 * `cmd/eca`: Loads settings, connects components, and manages graceful shutdown.
 * `internal/config`: Reads and validates environment variables.
-* `internal/email`: Extracts and normalizes the `From` address from an email stream.
+* `internal/email`: Extracts the normalized `From` address and computes a content fingerprint from an email stream.
 * `internal/source`: Streams entries from a directory (`DirSource`) or `.tar.gz` archive (`TarGzSource`).
 * `internal/store`: Stores run status and sender counts in memory (`MemoryStore`).
 * `internal/store/redis`: Stores run status, lock leases, and sender counts in Redis (`Store`).
