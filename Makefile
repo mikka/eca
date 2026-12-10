@@ -16,8 +16,10 @@ ECA_DATA_PATH       ?= ./data/maildir
 ECA_STORE_TYPE      ?= memory
 ECA_DATA_HOST_PATH  ?= $(CURDIR)/data
 ECA_TEST_REDIS_ADDR ?= 127.0.0.1:6379
+ENRON_URL           ?= https://www.cs.cmu.edu/~enron/enron_mail_20150507.tar.gz
+DATA_ARCHIVE        ?= data/enron_mail_20150507.tar.gz
 
-.PHONY: help clean \
+.PHONY: help clean fetch-data \
 	build run tidy fmt fmt-check \
 	vet lint vuln test test-short test-cover test-redis check \
 	docker-build compose-up compose-down compose-clean compose-logs \
@@ -33,6 +35,16 @@ help: ## Show available targets
 
 clean: ## Remove built binaries and coverage files
 	rm -rf $(BIN_DIR) coverage.out coverage.html
+
+fetch-data: ## Download the Enron 2015 .tar.gz dataset into data/
+	@mkdir -p $$(dirname "$(DATA_ARCHIVE)")
+	@if [ -f "$(DATA_ARCHIVE)" ]; then \
+		echo "Dataset archive already exists at $(DATA_ARCHIVE)"; \
+	else \
+		echo "Downloading $(ENRON_URL) -> $(DATA_ARCHIVE)"; \
+		curl -fSL "$(ENRON_URL)" -o "$(DATA_ARCHIVE).part"; \
+		mv "$(DATA_ARCHIVE).part" "$(DATA_ARCHIVE)"; \
+	fi
 
 ##@ Build & Run
 
